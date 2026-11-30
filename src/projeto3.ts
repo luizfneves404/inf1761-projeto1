@@ -34,6 +34,7 @@ let canvas: HTMLCanvasElement | null = null;
 let device: GPUDevice | null = null;
 let context: GPUCanvasContext | null = null;
 let algorithm: Algorithm | null = null;
+// Formato de cor dos alvos: a variante "-srgb" do formato do canvas (ver main).
 let targetFormat: GPUTextureFormat | null = null;
 // Amostragem múltipla (MSAA): 4 amostras por pixel, ou 1 (desligada). A
 // tecla "m" alterna; a contagem é estado imutável do Pipeline, então os
@@ -121,6 +122,18 @@ const QUAD: ShaderVertexBufferLayoutInput[] = [
   },
 ];
 
+// Cores escolhidas a olho estão em sRGB (codificadas, como num seletor de
+// cor). Os shaders fazem contas de luz, que só valem com valores
+// proporcionais à luz (lineares). Como o alvo agora é "-srgb", o hardware
+// recodifica na escrita; então cada cor autorada é decodificada aqui, uma
+// vez, com a curva sRGB. 0 e 1 não mudam.
+function linear(c: number): number {
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+}
+function srgbMaterial(r: number, g: number, b: number): PhongMaterial {
+  return new PhongMaterial(linear(r), linear(g), linear(b));
+}
+
 // Matriz de sombra planar: projeta a cena, a partir da luz pontual l, sobre
 // o plano n (n.x + d = 0). M = (n.l) I - l n^T, com l = (lx, ly, lz, 1).
 // Cada vec4 é uma coluna: M[i][j] = (n.l) delta_ij - l_i n_j. O ponto
@@ -170,6 +183,10 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
   // coerente com o céu.
   const lightPos = gm.vec4(-1.5, 5.0, 2.75, 1.0);
   const light = new PointLight(lightPos[0], lightPos[1], lightPos[2], "world");
+  // A ambiente padrão (0.2) agora é linear, e na tela apareceria como ~48%
+  // de brilho: a sombra ficaria lavada. 0.3 em sRGB dá ~0.07 linear.
+  const ambient = linear(0.3);
+  light.setAmbient(ambient, ambient, ambient);
 
   // Os shaders calculam o vetor de visão como -posição, o que só vale no
   // espaço da câmera (olho na origem).
@@ -216,11 +233,11 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
   const mirrorMat = new PhongMaterial(1.0, 1.0, 1.0);
   shdMirror.addMaterial(mirrorMat);
 
-  const floorMat = new PhongMaterial(0.55, 0.45, 0.35);
-  const white = new PhongMaterial(1.0, 1.0, 1.0);
-  const green = new PhongMaterial(0.5, 1.0, 0.5);
-  const red = new PhongMaterial(1.0, 0.5, 0.5);
-  const yellow = new PhongMaterial(1.0, 1.0, 0.5);
+  const floorMat = srgbMaterial(0.55, 0.45, 0.35);
+  const white = srgbMaterial(1.0, 1.0, 1.0);
+  const green = srgbMaterial(0.5, 1.0, 0.5);
+  const red = srgbMaterial(1.0, 0.5, 0.5);
+  const yellow = srgbMaterial(1.0, 1.0, 0.5);
   for (const m of [floorMat, white, red, yellow]) shader.addMaterial(m);
   shdPaper.addMaterial(white);
   shdBall.addMaterial(green);
@@ -501,20 +518,20 @@ function makeFramebuffers(
     msaaTexture?.destroy();
     msaaTexture = device.createTexture({
       size: [w, h, 1],
-      format: target.format,
+      format: targetFormat ?? target.format,
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
       sampleCount,
     });
   }
   const color: GPURenderPassColorAttachment = {
-    view: target.createView(),
-    clearValue: [0.6, 0.75, 0.9, 1.0],
+    view: target.createView({ format: targetFormat ?? target.format }),
+    clearValue: [0.0, 0.0, 0.0, 1.0], // o skybox cobre o fundo
     loadOp: "clear",
     storeOp: "store",
   };
   if (sampleCount > 1 && msaaTexture !== null) {
     color.view = msaaTexture.createView();
-    color.resolveTarget = target.createView();
+    color.resolveTarget = target.createView({ format: targetFormat ?? target.format });
   }
   const depthView = (depthTexture as GPUTexture).createView();
   return {
@@ -558,8 +575,13 @@ async function main(): Promise<void> {
   device = await adapter.requestDevice();
   context = canvas.getContext("webgpu");
   if (context === null) throw new Error("webgpu context unavailable");
-  targetFormat = navigator.gpu.getPreferredCanvasFormat();
-  context.configure({ device, format: targetFormat });
+  // O canvas não aceita formato "-srgb" direto, mas aceita uma vista
+  // "-srgb" dele (viewFormats). Com alvo "-srgb", o hardware recebe cores
+  // lineares do shader e as codifica ao gravar - e o resolve do MSAA tira
+  // a média em espaço linear, como pede a aula.
+  const canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+  targetFormat = `${canvasFormat}-srgb` as GPUTextureFormat;
+  context.configure({ device, format: canvasFormat, viewFormats: [targetFormat] });
 
   algorithm = new Algorithm(device);
   await initialize(device, targetFormat);
