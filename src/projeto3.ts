@@ -23,6 +23,8 @@ import { Quad } from "./quad";
 import { Texture } from "./texture";
 import { Sampler } from "./sampler";
 import { TextureSet } from "./textureset";
+import { TexCube } from "./texcube";
+import { SkyBox, SkyBoxTransform } from "./skybox";
 import { Luxor } from "./luxor/luxor";
 import type { LuxorEngine } from "./luxor/luxorengine";
 import type { Animation } from "./luxor/animation";
@@ -162,7 +164,11 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
 
   // Luz pontual (w = 1 em light_position), definida no espaço do mundo; o
   // motor a converte para o espaço de iluminação do shader (câmera).
-  const lightPos = gm.vec4(3.0, 5.0, 3.0, 1.0);
+  // A luz vem de onde está o sol da imagem do skybox: direção
+  // (-0.30, 1.00, 0.55), tirada do texel do sol na aula de ambiente. Assim o
+  // brilho especular do espelho cai sobre o sol refletido, e a sombra é
+  // coerente com o céu.
+  const lightPos = gm.vec4(-1.5, 5.0, 2.75, 1.0);
   const light = new PointLight(lightPos[0], lightPos[1], lightPos[2], "world");
 
   // Os shaders calculam o vetor de visão como -posição, o que só vale no
@@ -184,6 +190,31 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
     space: "camera",
   });
   shdBall.setVertexBuffers(COORD_NORMAL_TEXCOORD);
+
+  // Mapeamento de ambiente: o mesmo cubo (TextureSet) no fundo e no reflexo.
+  // Os dois shaders trabalham no espaço do MUNDO, onde o cubo está preso.
+  const shdSky = await Shader.load(device, "/shaders/projeto3/skybox.wgsl", { space: "world" });
+  shdSky.setVertexBuffers([
+    {
+      arrayStride: 3 * 4,
+      stepMode: "vertex",
+      attributes: [{ format: "float32x3", offset: 0, varName: "pos" }],
+    },
+  ]);
+  const shdMirror = await Shader.load(device, "/shaders/projeto3/mirror.wgsl", {
+    light,
+    space: "world",
+  });
+  shdMirror.setVertexBuffers(COORD_NORMAL);
+  const skyTextures = new TextureSet([
+    await TexCube.load(device, "environment_texture", "/images/skybox.jpg"),
+    new Sampler(device, "environment_sampler"),
+  ]);
+  shdSky.addTextureSet(skyTextures);
+  shdMirror.addTextureSet(skyTextures);
+  // base_color branca: o espelho ideal, sem cor própria
+  const mirrorMat = new PhongMaterial(1.0, 1.0, 1.0);
+  shdMirror.addMaterial(mirrorMat);
 
   const floorMat = new PhongMaterial(0.55, 0.45, 0.35);
   const white = new PhongMaterial(1.0, 1.0, 1.0);
@@ -290,6 +321,21 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
   trfLamp.scale(LAMP_SCALE, LAMP_SCALE, LAMP_SCALE);
   const lampNode = new Node({ trf: trfLamp, nodes: [luxor.getNode()] });
 
+  // Esfera espelhada apoiada no chão (topo em y = -1.8), ao lado da mesa.
+  const trfMirror = new Transform();
+  trfMirror.translate(2.6, -1.2, -0.2);
+  trfMirror.scale(0.6, 0.6, 0.6);
+  const mirrorNode = new Node({ trf: trfMirror, apps: [mirrorMat, skyTextures], shps: [sphere] });
+
+  // O fundo: um cubo em volta da câmera, numa cena só dele (é a primeira
+  // passada, e não pode entrar na passada que marca a sombra).
+  const skyRoot = new Node({
+    trf: new SkyBoxTransform(),
+    apps: [skyTextures],
+    shps: [new SkyBox(device)],
+  });
+  const sky = new Scene(skyRoot);
+
   const paperNode = new Node({ trf: trfPaper, apps: [white, paperTextures], shps: [quad] });
   const ballNode = new Node({ trf: trfBall, apps: [green, ballTextures], shps: [sphere] });
 
@@ -303,6 +349,7 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
       tableLeg(-4.5, -4.5),
       paperNode,
       ballNode,
+      mirrorNode,
       new Node({ trf: trfRedBall, apps: [red], shps: [sphere] }),
       lampNode,
     ],
@@ -330,6 +377,9 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
     paperMark: Pipeline;
     ballMark: Pipeline;
     floorLit: Pipeline; // chão iluminado, só fora da sombra
+    mirror: Pipeline;
+    mirrorMark: Pipeline;
+    sky: Pipeline;
   }
   let pip: Pipelines | null = null;
   makePipelines = (count: number): void => {
@@ -348,11 +398,19 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
         depthStencil: { format: DEPTH_STENCIL_FORMAT, depthBias: -1, depthBiasSlopeScale: -1 },
       }),
       ball: new Pipeline(shdBall, format, normal),
+      mirror: new Pipeline(shdMirror, format, normal),
+      // O skybox não grava profundidade: passa no teste, mas o que vier
+      // depois o cobre, mesmo ele estando colado na câmera.
+      sky: new Pipeline(shdSky, format, {
+        multisample,
+        depthStencil: { format: DEPTH_STENCIL_FORMAT, depthWriteEnabled: false },
+      }),
       // O papel e a bola têm pipeline próprio (outro shader), que venceria o
       // da raiz: cada um precisa da sua versão de marcação.
       sceneMark: new Pipeline(shader, format, mark),
       paperMark: new Pipeline(shdPaper, format, mark),
       ballMark: new Pipeline(shdBall, format, mark),
+      mirrorMark: new Pipeline(shdMirror, format, mark),
       // "equal" na profundidade: só repinta o que o próprio chão deixou no
       // buffer na passada anterior; não grava profundidade de novo.
       floorLit: new Pipeline(shader, format, {
@@ -375,6 +433,7 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
     root.setPipeline(marking ? pip.sceneMark : pip.scene);
     paperNode.setPipeline(marking ? pip.paperMark : pip.paper);
     ballNode.setPipeline(marking ? pip.ballMark : pip.ball);
+    mirrorNode.setPipeline(marking ? pip.mirrorMark : pip.mirror);
   }
 
   // As passadas de um quadro. Cada uma é um render pass com o seu submit:
@@ -382,9 +441,12 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
   // os desenhos submetidos depois dele.
   renderFrame = (clearFb: Framebuffer, loadFb: Framebuffer, size: CanvasSize): void => {
     if (algorithm === null || camera === null || pip === null) return;
-    // 1. Limpa e desenha a cena (sem o chão).
+    // 0. Limpa e desenha o fundo, primeiro.
+    skyRoot.setPipeline(pip.sky);
+    algorithm.renderPass(clearFb, sky, camera, size);
+    // 1. A cena (sem o chão).
     useScenePipelines(false);
-    algorithm.renderPass(clearFb, objects, camera, size);
+    algorithm.renderPass(loadFb, objects, camera, size);
     if (!shadows) {
       floorRoot.setPipeline(pip.scene);
       algorithm.renderPass(loadFb, floor, camera, size);
