@@ -58,6 +58,32 @@ let lastTime: number | null = null;
 let animationFrameId: number | null = null;
 let disposed = false;
 
+// Medidor de desempenho, para comparar as técnicas à mão (teclas m e s).
+// Junta um segundo de quadros e então mostra duas médias:
+// - FPS: quantos quadros o requestAnimationFrame entregou. Ele está preso
+//   à taxa do monitor (vsync), então com folga fica em 60 (ou 144).
+// - GPU: ms do início do desenho até a GPU avisar que terminou todo o
+//   trabalho enviado (onSubmittedWorkDone). Não depende do vsync, então
+//   mostra o custo mesmo quando o FPS está no teto.
+const stats = { start: 0, frames: 0, gpuMs: 0, gpuFrames: 0 };
+let statsLabel: HTMLElement | null = null;
+
+function updateStats(time: number): void {
+  if (stats.start === 0) stats.start = time;
+  stats.frames += 1;
+  const elapsed = time - stats.start;
+  if (elapsed < 1000 || statsLabel === null) return;
+  const fps = (stats.frames * 1000) / elapsed;
+  const gpu = stats.gpuFrames > 0 ? stats.gpuMs / stats.gpuFrames : 0;
+  statsLabel.textContent =
+    `${fps.toFixed(0)} FPS | GPU ${gpu.toFixed(2)} ms/quadro\n` +
+    `MSAA ${sampleCount}x (m) | sombra ${shadows ? "ligada" : "desligada"} (s)`;
+  stats.start = time;
+  stats.frames = 0;
+  stats.gpuMs = 0;
+  stats.gpuFrames = 0;
+}
+
 function cleanup(): void {
   if (disposed) return;
   disposed = true;
@@ -561,14 +587,21 @@ function draw(time: number): void {
   const dt = lastTime === null ? 0 : (time - lastTime) / 1000;
   lastTime = time;
   lamp?.update(dt);
+  updateStats(time);
   const target = context.getCurrentTexture();
   const fb = makeFramebuffers(device, target);
+  const t0 = performance.now();
   renderFrame(fb.clear, fb.load, [target.width, target.height]);
+  void device.queue.onSubmittedWorkDone().then(() => {
+    stats.gpuMs += performance.now() - t0;
+    stats.gpuFrames += 1;
+  });
   animationFrameId = requestAnimationFrame(draw);
 }
 
 async function main(): Promise<void> {
   canvas = document.querySelector<HTMLCanvasElement>("canvas");
+  statsLabel = document.querySelector<HTMLElement>("#stats");
   if (canvas === null) throw new Error("canvas not found");
   const adapter = await navigator.gpu.requestAdapter();
   if (adapter === null) throw new Error("no GPU adapter");
