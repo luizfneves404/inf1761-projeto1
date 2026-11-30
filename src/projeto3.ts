@@ -7,6 +7,7 @@
 
 import * as gm from "./graphicsmath";
 import { Camera3D } from "./camera3d";
+import type { CanvasSize } from "./camera";
 import { PointLight } from "./pointlight";
 import { Shader, type ShaderVertexBufferLayoutInput } from "./shader";
 import { Pipeline } from "./pipeline";
@@ -39,6 +40,11 @@ let sampleCount = 4;
 let msaaTexture: GPUTexture | null = null;
 let depthTexture: GPUTexture | null = null;
 let makePipelines: ((sampleCount: number) => void) | null = null;
+// Sombra planar com stencil. A tecla "s" alterna, para comparar.
+let shadows = true;
+// As passadas de um quadro (montadas em initialize, que conhece os nós).
+let renderFrame: ((clearFb: Framebuffer, loadFb: Framebuffer, size: CanvasSize) => void) | null =
+  null;
 let camera: Camera3D | null = null;
 let scene: Scene | null = null;
 let lamp: LuxorEngine | null = null;
@@ -113,6 +119,40 @@ const QUAD: ShaderVertexBufferLayoutInput[] = [
   },
 ];
 
+// Matriz de sombra planar: projeta a cena, a partir da luz pontual l, sobre
+// o plano n (n.x + d = 0). M = (n.l) I - l n^T, com l = (lx, ly, lz, 1).
+// Cada vec4 é uma coluna: M[i][j] = (n.l) delta_ij - l_i n_j. O ponto
+// projetado sai com w = n.l - n.p, e a divisão por w (depois do vertex
+// shader) completa a projeção. Transcrição do shadowMatrix da aula.
+function shadowMatrix(n: gm.Vec4, l: gm.Vec4): gm.Mat4 {
+  const ndotl = n[0] * l[0] + n[1] * l[1] + n[2] * l[2];
+  return gm.mat4FromColumns(
+    gm.vec4(ndotl + n[3] - l[0] * n[0], -l[1] * n[0], -l[2] * n[0], -n[0]),
+    gm.vec4(-l[0] * n[1], ndotl + n[3] - l[1] * n[1], -l[2] * n[1], -n[1]),
+    gm.vec4(-l[0] * n[2], -l[1] * n[2], ndotl + n[3] - l[2] * n[2], -n[2]),
+    gm.vec4(-l[0] * n[3], -l[1] * n[3], -l[2] * n[3], ndotl),
+  );
+}
+
+// Stencil, como na aula: o depth buffer passa a ter 8 bits de stencil.
+const DEPTH_STENCIL_FORMAT: GPUTextureFormat = "depth24plus-stencil8";
+
+// Marcação: o teste de stencil sempre falha ("never"), então nada vai para
+// cor nem profundidade; em todos os casos o stencil recebe stencilReference.
+const MARK: GPUStencilFaceState = {
+  compare: "never",
+  failOp: "replace",
+  depthFailOp: "replace",
+  passOp: "replace",
+};
+// Chão iluminado: passa só onde o stencil NÃO vale 1 (fora da sombra).
+const OUTSIDE_MARK: GPUStencilFaceState = {
+  compare: "not-equal",
+  failOp: "keep",
+  depthFailOp: "keep",
+  passOp: "keep",
+};
+
 // Cena do projeto 2 (mesa com objetos) sobre um chão, com uma luz pontual
 // no lugar do spot. Sem fog e sem plano de corte.
 async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<void> {
@@ -122,7 +162,8 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
 
   // Luz pontual (w = 1 em light_position), definida no espaço do mundo; o
   // motor a converte para o espaço de iluminação do shader (câmera).
-  const light = new PointLight(3.0, 5.0, 3.0, "world");
+  const lightPos = gm.vec4(3.0, 5.0, 3.0, 1.0);
+  const light = new PointLight(lightPos[0], lightPos[1], lightPos[2], "world");
 
   // Os shaders calculam o vetor de visão como -posição, o que só vale no
   // espaço da câmera (olho na origem).
@@ -254,7 +295,6 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
 
   const root = new Node({
     nodes: [
-      new Node({ trf: trfFloor, apps: [floorMat], shps: [cube] }),
       new Node({ trf: trfTop, apps: [white], shps: [cube] }),
       new Node({ trf: trfBrick, apps: [yellow], shps: [cube] }),
       tableLeg(4.5, 4.5),
@@ -268,23 +308,107 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
     ],
   });
   scene = new Scene(root);
+  const objects = scene;
+
+  // O receptor da sombra: o chão, numa cena só dele.
+  const floorRoot = new Node({ trf: trfFloor, apps: [floorMat], shps: [cube] });
+  const floor = new Scene(floorRoot);
+
+  // Sombra sobre o topo do chão, y = -1.8: o plano y + 1.8 = 0.
+  const floorPlane = gm.vec4(0.0, 1.0, 0.0, 1.8);
+  const trfShadow = new Transform();
+  trfShadow.multMatrix(shadowMatrix(floorPlane, lightPos));
 
   // A contagem de amostras faz parte do estado imutável do Pipeline: o
   // pipeline e a passada têm de declarar a mesma contagem. Trocar o MSAA é,
-  // portanto, refazer os pipelines e pendurá-los de novo nos nós.
+  // portanto, refazer os pipelines (ver a tecla "m").
+  interface Pipelines {
+    scene: Pipeline; // cena normal (e chão só com a ambiente)
+    paper: Pipeline;
+    ball: Pipeline;
+    sceneMark: Pipeline; // cena achatada no chão: só marca o stencil
+    paperMark: Pipeline;
+    ballMark: Pipeline;
+    floorLit: Pipeline; // chão iluminado, só fora da sombra
+  }
+  let pip: Pipelines | null = null;
   makePipelines = (count: number): void => {
     const multisample = { count };
-    root.setPipeline(new Pipeline(shader, format, { multisample }));
-    // depthBias tira o z-fighting entre o papel e o tampo logo abaixo dele.
-    paperNode.setPipeline(
-      new Pipeline(shdPaper, format, {
+    const normal = { multisample, depthStencil: { format: DEPTH_STENCIL_FORMAT } };
+    const mark = {
+      multisample,
+      depthStencil: { format: DEPTH_STENCIL_FORMAT, stencilFront: MARK, stencilBack: MARK },
+      stencilReference: 1,
+    };
+    pip = {
+      scene: new Pipeline(shader, format, normal),
+      // depthBias tira o z-fighting entre o papel e o tampo logo abaixo dele.
+      paper: new Pipeline(shdPaper, format, {
         multisample,
-        depthStencil: { depthBias: -1, depthBiasSlopeScale: -1 },
+        depthStencil: { format: DEPTH_STENCIL_FORMAT, depthBias: -1, depthBiasSlopeScale: -1 },
       }),
-    );
-    ballNode.setPipeline(new Pipeline(shdBall, format, { multisample }));
+      ball: new Pipeline(shdBall, format, normal),
+      // O papel e a bola têm pipeline próprio (outro shader), que venceria o
+      // da raiz: cada um precisa da sua versão de marcação.
+      sceneMark: new Pipeline(shader, format, mark),
+      paperMark: new Pipeline(shdPaper, format, mark),
+      ballMark: new Pipeline(shdBall, format, mark),
+      // "equal" na profundidade: só repinta o que o próprio chão deixou no
+      // buffer na passada anterior; não grava profundidade de novo.
+      floorLit: new Pipeline(shader, format, {
+        multisample,
+        depthStencil: {
+          format: DEPTH_STENCIL_FORMAT,
+          depthCompare: "equal",
+          depthWriteEnabled: false,
+          stencilFront: OUTSIDE_MARK,
+          stencilBack: OUTSIDE_MARK,
+        },
+        stencilReference: 1,
+      }),
+    };
   };
   makePipelines(sampleCount);
+
+  function useScenePipelines(marking: boolean): void {
+    if (pip === null) return;
+    root.setPipeline(marking ? pip.sceneMark : pip.scene);
+    paperNode.setPipeline(marking ? pip.paperMark : pip.paper);
+    ballNode.setPipeline(marking ? pip.ballMark : pip.ball);
+  }
+
+  // As passadas de um quadro. Cada uma é um render pass com o seu submit:
+  // entre elas muda o bloco global (a luz), e um write_buffer só vale para
+  // os desenhos submetidos depois dele.
+  renderFrame = (clearFb: Framebuffer, loadFb: Framebuffer, size: CanvasSize): void => {
+    if (algorithm === null || camera === null || pip === null) return;
+    // 1. Limpa e desenha a cena (sem o chão).
+    useScenePipelines(false);
+    algorithm.renderPass(clearFb, objects, camera, size);
+    if (!shadows) {
+      floorRoot.setPipeline(pip.scene);
+      algorithm.renderPass(loadFb, floor, camera, size);
+      return;
+    }
+    // 2. Marca no stencil a cena projetada no chão: M na raiz, e a cena
+    //    inteira se achata. Sombras que se sobrepõem marcam o mesmo 1.
+    root.setTransform(trfShadow);
+    useScenePipelines(true);
+    algorithm.renderPass(loadFb, objects, camera, size);
+    root.setTransform(null);
+    useScenePipelines(false);
+    // 3. O chão só com a luz ambiente, em toda parte. Desliga-se a luz, e
+    //    não o material: a ambiente também é base_color vezes a luz.
+    light.setDiffuse(0.0, 0.0, 0.0);
+    light.setSpecular(0.0, 0.0, 0.0);
+    floorRoot.setPipeline(pip.scene);
+    algorithm.renderPass(loadFb, floor, camera, size);
+    // 4. O chão iluminado de novo, onde o stencil não foi marcado.
+    light.setDiffuse(0.8, 0.8, 0.8);
+    light.setSpecular(1.0, 1.0, 1.0);
+    floorRoot.setPipeline(pip.floorLit);
+    algorithm.renderPass(loadFb, floor, camera, size);
+  };
 }
 
 // Os anexos da passada. Com MSAA, o desenho vai para uma textura com
@@ -292,7 +416,12 @@ async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<
 // é o resolve_target: ao fim da passada o hardware tira a média das
 // amostras de cada pixel e grava ali. A profundidade precisa da mesma
 // contagem de amostras que a cor.
-function makeFramebuffer(device: GPUDevice, target: GPUTexture): Framebuffer {
+// A primeira passada limpa (clear_fb); as outras partem do que a anterior
+// deixou (load_fb): cor, profundidade e stencil.
+function makeFramebuffers(
+  device: GPUDevice,
+  target: GPUTexture,
+): { clear: Framebuffer; load: Framebuffer } {
   const w = target.width;
   const h = target.height;
   const stale = (t: GPUTexture | null): boolean =>
@@ -301,7 +430,7 @@ function makeFramebuffer(device: GPUDevice, target: GPUTexture): Framebuffer {
     depthTexture?.destroy();
     depthTexture = device.createTexture({
       size: [w, h, 1],
-      format: "depth24plus",
+      format: DEPTH_STENCIL_FORMAT,
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
       sampleCount,
     });
@@ -325,31 +454,37 @@ function makeFramebuffer(device: GPUDevice, target: GPUTexture): Framebuffer {
     color.view = msaaTexture.createView();
     color.resolveTarget = target.createView();
   }
-  return new Framebuffer([color], {
-    view: (depthTexture as GPUTexture).createView(),
-    depthClearValue: 1.0,
-    depthLoadOp: "clear",
-    depthStoreOp: "store",
-  });
+  const depthView = (depthTexture as GPUTexture).createView();
+  return {
+    clear: new Framebuffer([color], {
+      view: depthView,
+      depthClearValue: 1.0,
+      depthLoadOp: "clear",
+      depthStoreOp: "store",
+      stencilClearValue: 0,
+      stencilLoadOp: "clear",
+      stencilStoreOp: "store",
+    }),
+    load: new Framebuffer([{ ...color, loadOp: "load" }], {
+      view: depthView,
+      depthLoadOp: "load",
+      depthStoreOp: "store",
+      stencilLoadOp: "load",
+      stencilStoreOp: "store",
+    }),
+  };
 }
 
 function draw(time: number): void {
-  if (
-    disposed ||
-    device === null ||
-    context === null ||
-    algorithm === null ||
-    camera === null ||
-    scene === null
-  ) {
+  if (disposed || device === null || context === null || renderFrame === null) {
     return;
   }
   const dt = lastTime === null ? 0 : (time - lastTime) / 1000;
   lastTime = time;
   lamp?.update(dt);
   const target = context.getCurrentTexture();
-  const fb = makeFramebuffer(device, target);
-  algorithm.renderPass(fb, scene, camera, [target.width, target.height]);
+  const fb = makeFramebuffers(device, target);
+  renderFrame(fb.clear, fb.load, [target.width, target.height]);
   animationFrameId = requestAnimationFrame(draw);
 }
 
@@ -376,6 +511,11 @@ function onKey(event: KeyboardEvent): void {
     sampleCount = sampleCount === 4 ? 1 : 4;
     makePipelines(sampleCount);
     console.log(`MSAA: ${sampleCount} amostra(s) por pixel`);
+    return;
+  }
+  // s: liga/desliga a sombra planar
+  if (event.key === "s") {
+    shadows = !shadows;
     return;
   }
   if (lamp === null) return;
