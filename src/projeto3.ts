@@ -14,7 +14,8 @@ import { PhongMaterial } from "./phongmaterial";
 import { Transform } from "./transform";
 import { Node } from "./node";
 import { Scene } from "./scene";
-import { Renderer } from "./renderer";
+import { Algorithm } from "./algorithm";
+import { Framebuffer } from "./framebuffer";
 import { Cube } from "./cube";
 import { Sphere } from "./sphere";
 import { Quad } from "./quad";
@@ -29,7 +30,15 @@ import { createReadPaperAnimation } from "./luxor/readpaper";
 let canvas: HTMLCanvasElement | null = null;
 let device: GPUDevice | null = null;
 let context: GPUCanvasContext | null = null;
-let renderer: Renderer | null = null;
+let algorithm: Algorithm | null = null;
+let targetFormat: GPUTextureFormat | null = null;
+// Amostragem múltipla (MSAA): 4 amostras por pixel, ou 1 (desligada). A
+// tecla "m" alterna; a contagem é estado imutável do Pipeline, então os
+// pipelines são refeitos a cada troca (ver makePipelines).
+let sampleCount = 4;
+let msaaTexture: GPUTexture | null = null;
+let depthTexture: GPUTexture | null = null;
+let makePipelines: ((sampleCount: number) => void) | null = null;
 let camera: Camera3D | null = null;
 let scene: Scene | null = null;
 let lamp: LuxorEngine | null = null;
@@ -52,7 +61,9 @@ function cleanup(): void {
   context = null;
   device?.destroy();
   device = null;
-  renderer = null;
+  algorithm = null;
+  msaaTexture?.destroy();
+  depthTexture?.destroy();
   camera = null;
   scene = null;
   canvas = null;
@@ -104,7 +115,7 @@ const QUAD: ShaderVertexBufferLayoutInput[] = [
 
 // Cena do projeto 2 (mesa com objetos) sobre um chão, com uma luz pontual
 // no lugar do spot. Sem fog e sem plano de corte.
-async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Promise<void> {
+async function initialize(device: GPUDevice, format: GPUTextureFormat): Promise<void> {
   if (canvas === null) throw new Error("canvas not found");
   camera = new Camera3D(viewerPos[0], viewerPos[1], viewerPos[2]);
   camera.createArcball().attach(canvas);
@@ -120,24 +131,18 @@ async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Pr
     space: "camera",
   });
   shader.setVertexBuffers(COORD_NORMAL);
-  const pipeline = new Pipeline(shader, targetFormat);
 
-  // depthBias tira o z-fighting entre o papel e o tampo logo abaixo dele.
   const shdPaper = await Shader.load(device, "/shaders/ilum_frag/textured.wgsl", {
     light,
     space: "camera",
   });
   shdPaper.setVertexBuffers(QUAD);
-  const pipelinePaper = new Pipeline(shdPaper, targetFormat, {
-    depthStencil: { depthBias: -1, depthBiasSlopeScale: -1 },
-  });
 
   const shdBall = await Shader.load(device, "/shaders/projeto3/lit_textured.wgsl", {
     light,
     space: "camera",
   });
   shdBall.setVertexBuffers(COORD_NORMAL_TEXCOORD);
-  const pipelineBall = new Pipeline(shdBall, targetFormat);
 
   const floorMat = new PhongMaterial(0.55, 0.45, 0.35);
   const white = new PhongMaterial(1.0, 1.0, 1.0);
@@ -244,8 +249,10 @@ async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Pr
   trfLamp.scale(LAMP_SCALE, LAMP_SCALE, LAMP_SCALE);
   const lampNode = new Node({ trf: trfLamp, nodes: [luxor.getNode()] });
 
+  const paperNode = new Node({ trf: trfPaper, apps: [white, paperTextures], shps: [quad] });
+  const ballNode = new Node({ trf: trfBall, apps: [green, ballTextures], shps: [sphere] });
+
   const root = new Node({
-    pipeline,
     nodes: [
       new Node({ trf: trfFloor, apps: [floorMat], shps: [cube] }),
       new Node({ trf: trfTop, apps: [white], shps: [cube] }),
@@ -254,33 +261,95 @@ async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Pr
       tableLeg(-4.5, 4.5),
       tableLeg(4.5, -4.5),
       tableLeg(-4.5, -4.5),
-      new Node({
-        pipeline: pipelinePaper,
-        trf: trfPaper,
-        apps: [white, paperTextures],
-        shps: [quad],
-      }),
-      new Node({
-        pipeline: pipelineBall,
-        trf: trfBall,
-        apps: [green, ballTextures],
-        shps: [sphere],
-      }),
+      paperNode,
+      ballNode,
       new Node({ trf: trfRedBall, apps: [red], shps: [sphere] }),
       lampNode,
     ],
   });
   scene = new Scene(root);
+
+  // A contagem de amostras faz parte do estado imutável do Pipeline: o
+  // pipeline e a passada têm de declarar a mesma contagem. Trocar o MSAA é,
+  // portanto, refazer os pipelines e pendurá-los de novo nos nós.
+  makePipelines = (count: number): void => {
+    const multisample = { count };
+    root.setPipeline(new Pipeline(shader, format, { multisample }));
+    // depthBias tira o z-fighting entre o papel e o tampo logo abaixo dele.
+    paperNode.setPipeline(
+      new Pipeline(shdPaper, format, {
+        multisample,
+        depthStencil: { depthBias: -1, depthBiasSlopeScale: -1 },
+      }),
+    );
+    ballNode.setPipeline(new Pipeline(shdBall, format, { multisample }));
+  };
+  makePipelines(sampleCount);
+}
+
+// Os anexos da passada. Com MSAA, o desenho vai para uma textura com
+// `sampleCount` amostras por pixel, e a textura do canvas (uma amostra)
+// é o resolve_target: ao fim da passada o hardware tira a média das
+// amostras de cada pixel e grava ali. A profundidade precisa da mesma
+// contagem de amostras que a cor.
+function makeFramebuffer(device: GPUDevice, target: GPUTexture): Framebuffer {
+  const w = target.width;
+  const h = target.height;
+  const stale = (t: GPUTexture | null): boolean =>
+    t === null || t.width !== w || t.height !== h || t.sampleCount !== sampleCount;
+  if (stale(depthTexture)) {
+    depthTexture?.destroy();
+    depthTexture = device.createTexture({
+      size: [w, h, 1],
+      format: "depth24plus",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      sampleCount,
+    });
+  }
+  if (sampleCount > 1 && stale(msaaTexture)) {
+    msaaTexture?.destroy();
+    msaaTexture = device.createTexture({
+      size: [w, h, 1],
+      format: target.format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      sampleCount,
+    });
+  }
+  const color: GPURenderPassColorAttachment = {
+    view: target.createView(),
+    clearValue: [0.6, 0.75, 0.9, 1.0],
+    loadOp: "clear",
+    storeOp: "store",
+  };
+  if (sampleCount > 1 && msaaTexture !== null) {
+    color.view = msaaTexture.createView();
+    color.resolveTarget = target.createView();
+  }
+  return new Framebuffer([color], {
+    view: (depthTexture as GPUTexture).createView(),
+    depthClearValue: 1.0,
+    depthLoadOp: "clear",
+    depthStoreOp: "store",
+  });
 }
 
 function draw(time: number): void {
-  if (disposed || context === null || renderer === null || camera === null || scene === null) {
+  if (
+    disposed ||
+    device === null ||
+    context === null ||
+    algorithm === null ||
+    camera === null ||
+    scene === null
+  ) {
     return;
   }
   const dt = lastTime === null ? 0 : (time - lastTime) / 1000;
   lastTime = time;
   lamp?.update(dt);
-  renderer.render(context.getCurrentTexture(), scene, camera);
+  const target = context.getCurrentTexture();
+  const fb = makeFramebuffer(device, target);
+  algorithm.renderPass(fb, scene, camera, [target.width, target.height]);
   animationFrameId = requestAnimationFrame(draw);
 }
 
@@ -292,16 +361,23 @@ async function main(): Promise<void> {
   device = await adapter.requestDevice();
   context = canvas.getContext("webgpu");
   if (context === null) throw new Error("webgpu context unavailable");
-  const targetFormat = navigator.gpu.getPreferredCanvasFormat();
+  targetFormat = navigator.gpu.getPreferredCanvasFormat();
   context.configure({ device, format: targetFormat });
 
-  renderer = new Renderer(device, { depthTest: true, clearValue: [0.6, 0.75, 0.9, 1.0] });
+  algorithm = new Algorithm(device);
   await initialize(device, targetFormat);
   window.addEventListener("keydown", onKey);
   animationFrameId = requestAnimationFrame(draw);
 }
 
 function onKey(event: KeyboardEvent): void {
+  // m: liga/desliga o MSAA (4 amostras <-> 1)
+  if (event.key === "m" && makePipelines !== null) {
+    sampleCount = sampleCount === 4 ? 1 : 4;
+    makePipelines(sampleCount);
+    console.log(`MSAA: ${sampleCount} amostra(s) por pixel`);
+    return;
+  }
   if (lamp === null) return;
   if (event.key === "d") lamp.standDown();
   else if (event.key === "u") lamp.standUp();
