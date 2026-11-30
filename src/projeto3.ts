@@ -67,6 +67,9 @@ let disposed = false;
 //   mostra o custo mesmo quando o FPS está no teto.
 const stats = { start: 0, frames: 0, gpuMs: 0, gpuFrames: 0 };
 let statsLabel: HTMLElement | null = null;
+// Que GPU o navegador entregou. Se o WebGPU cair no emulador em software
+// (o navegador desenha no processador), os tempos não dizem nada da placa.
+let adapterName = "";
 
 function updateStats(time: number): void {
   if (stats.start === 0) stats.start = time;
@@ -77,7 +80,8 @@ function updateStats(time: number): void {
   const gpu = stats.gpuFrames > 0 ? stats.gpuMs / stats.gpuFrames : 0;
   statsLabel.textContent =
     `${fps.toFixed(0)} FPS | GPU ${gpu.toFixed(2)} ms/quadro\n` +
-    `MSAA ${sampleCount}x (m) | sombra ${shadows ? "ligada" : "desligada"} (s)`;
+    `MSAA ${sampleCount}x (m) | sombra ${shadows ? "ligada" : "desligada"} (s)\n` +
+    adapterName;
   stats.start = time;
   stats.frames = 0;
   stats.gpuMs = 0;
@@ -605,6 +609,10 @@ async function main(): Promise<void> {
   if (canvas === null) throw new Error("canvas not found");
   const adapter = await navigator.gpu.requestAdapter();
   if (adapter === null) throw new Error("no GPU adapter");
+  const info = adapter.info;
+  adapterName =
+    `GPU: ${[info.vendor, info.architecture, info.description].filter((s) => s).join(" ")}` +
+    (info.isFallbackAdapter ? " (EMULADA NO PROCESSADOR)" : "");
   device = await adapter.requestDevice();
   context = canvas.getContext("webgpu");
   if (context === null) throw new Error("webgpu context unavailable");
