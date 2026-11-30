@@ -50,10 +50,10 @@ fn vs_main(
   if (global.light_position.w == 0.0) {
     out.light = normalize(global.light_position.xyz);
   } else {
-    out.light = normalize(global.light_position.xyz - veye);
+    out.light = global.light_position.xyz - veye;
   }
   out.normal = (m.normal * vec4<f32>(normal, 0.0)).xyz;
-  out.view = normalize(-veye);
+  out.view = -veye;
   out.texcoord = texcoord;
   out.clip_position = global.projection * vec4<f32>(veye, 1.0);
   return out;
@@ -61,6 +61,11 @@ fn vs_main(
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+  // luz e vista chegam sem normalizar: (luz - p) e (-p) variam de forma
+  // afim com a posicao p, entao a interpolacao entre vertices da o valor
+  // exato do pixel; so aqui, depois de interpolar, viram direcoes. Se
+  // fossem normalizadas no vertice, a interpolacao erraria em triangulos
+  // grandes (o chao). A normal tambem e renormalizada: interpolar encurta.
   let normal = normalize(in.normal);
   let light = normalize(in.light);
   let view = normalize(in.view);

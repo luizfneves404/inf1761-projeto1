@@ -46,14 +46,16 @@ fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) coord: vec
   var out: VertexOutput;
   out.normal = normalize((m.normal * vec4<f32>(normal, 0.0)).xyz);
   // no mundo, o olho não está na origem: a visão vai do ponto à câmera
-  out.view = normalize(global.camera_position.xyz - p.xyz);
-  out.light = normalize(global.light_position.xyz - p.xyz);
+  out.view = global.camera_position.xyz - p.xyz;
+  out.light = global.light_position.xyz - p.xyz;
   out.position = global.projection * p;
   return out;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+  // luz e vista chegam sem normalizar (ver ilum_frag/lit.wgsl): interpolar
+  // (luz - p) e (camera - p) é exato; a direção sai daqui.
   let normal = normalize(in.normal);
   let view = normalize(in.view);
   let light = normalize(in.light);
