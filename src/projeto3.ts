@@ -23,6 +23,8 @@ import { Sampler } from "./sampler";
 import { TextureSet } from "./textureset";
 import { Luxor } from "./luxor/luxor";
 import type { LuxorEngine } from "./luxor/luxorengine";
+import type { Animation } from "./luxor/animation";
+import { createReadPaperAnimation } from "./luxor/readpaper";
 
 let canvas: HTMLCanvasElement | null = null;
 let device: GPUDevice | null = null;
@@ -31,6 +33,8 @@ let renderer: Renderer | null = null;
 let camera: Camera3D | null = null;
 let scene: Scene | null = null;
 let lamp: LuxorEngine | null = null;
+let readPaper: Animation | null = null;
+let atPaper = false;
 let lastTime: number | null = null;
 
 let animationFrameId: number | null = null;
@@ -196,13 +200,48 @@ async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Pr
   trfRedBall.translate(2.5, 1.0, -2.5);
 
   // Luminária do professor: malhas com ~65 unidades de altura, escaladas
-  // para ~1.3 e apoiadas no tampo (y = 0).
+  // para ~1.3 e apoiadas no tampo (y = 0). A frente dela é o +z local.
+  const LAMP_SCALE = 0.02;
   const luxor = await Luxor.load(device);
   for (const m of luxor.getMaterials()) shader.addMaterial(m);
   lamp = luxor.getEngine();
+
+  // Onde ler o papel, a partir da própria matriz dele. O quad ocupa
+  // [0,1]x[0,1] e o topo da imagem fica em y = 1 (t corre ao contrário de y),
+  // então o leitor fica além da borda y = 0 olhando na direção +y local.
+  const paperM = trfPaper.getMatrix();
+  const bottomMid = gm.mat4MulVec4(paperM, [0.5, 0, 0, 1]);
+  const topMid = gm.mat4MulVec4(paperM, [0.5, 1, 0, 1]);
+  const axisX = topMid[0] - bottomMid[0];
+  const axisZ = topMid[2] - bottomMid[2];
+  const axisLen = Math.hypot(axisX, axisZ);
+  const readDirX = axisX / axisLen;
+  const readDirZ = axisZ / axisLen;
+  const margin = 0.3; // raio da base (~0.27) + folga
+  const readX = bottomMid[0] - readDirX * margin;
+  const readZ = bottomMid[2] - readDirZ * margin;
+
+  // Começa num canto livre da mesa, virada para o ponto de leitura.
+  const startX = -0.9;
+  const startZ = 1.1;
+  const hopCount = 3;
+  const toReadX = readX - startX;
+  const toReadZ = readZ - startZ;
+  // Ângulo em Y que leva o +z local à direção (dx, dz): atan2(dx, dz).
+  const heading = (Math.atan2(toReadX, toReadZ) * 180) / Math.PI;
+  const readHeading = (Math.atan2(readDirX, readDirZ) * 180) / Math.PI;
+  let turnAngle = readHeading - heading;
+  turnAngle = ((((turnAngle + 180) % 360) + 360) % 360) - 180; // menor giro, em (-180, 180]
+  readPaper = createReadPaperAnimation(lamp, {
+    hopCount,
+    hopDistance: Math.hypot(toReadX, toReadZ) / hopCount / LAMP_SCALE,
+    turnAngle,
+  });
+
   const trfLamp = new Transform();
-  trfLamp.translate(-0.9, 0.0, 0.6);
-  trfLamp.scale(0.02, 0.02, 0.02);
+  trfLamp.translate(startX, 0.0, startZ);
+  trfLamp.rotate(heading, 0.0, 1.0, 0.0);
+  trfLamp.scale(LAMP_SCALE, LAMP_SCALE, LAMP_SCALE);
   const lampNode = new Node({ trf: trfLamp, nodes: [luxor.getNode()] });
 
   const root = new Node({
@@ -268,6 +307,10 @@ function onKey(event: KeyboardEvent): void {
   else if (event.key === "u") lamp.standUp();
   else if (event.key === "j") lamp.jumpForward();
   else if (event.key === "b") lamp.jumpBackward();
+  // r: vai ler o papel (ou, se já leu, rebobina e volta ao início)
+  else if (event.key === "r" && readPaper !== null) {
+    if (lamp.play(readPaper, atPaper)) atPaper = !atPaper;
+  }
 }
 
 void main();

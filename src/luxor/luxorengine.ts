@@ -229,6 +229,16 @@ export class LuxorEngine extends Engine {
     return true;
   }
 
+  // Plays an extra Animation built outside this class (e.g. readpaper.ts).
+  // Like the jumps, it must start and end in the "down" pose. No-op
+  // (false) unless the lamp is "down" and idle.
+  play(anim: Animation, reverse: boolean): boolean {
+    if (this.currAnim || this.status !== "down") return false;
+    this.currAnim = anim;
+    this.reverse = reverse;
+    return true;
+  }
+
   // Rotates the head by angle degrees around Y, accumulating into headAngle.
   turnHead(angle: number): void {
     this.trfCupula.rotate(angle, 0.0, 1.0, 0.0);
