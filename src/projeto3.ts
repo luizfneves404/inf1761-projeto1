@@ -2,13 +2,13 @@
 // as técnicas de animação/renderização escolhidas são adicionadas.
 //
 // Ordem das transformações: Transform multiplica à direita, então em
-//   trf.translate(...); trf.scale(...);
-// o objeto é primeiro escalado e depois transladado (M = T * S).
+//   trf.scale(...); trf.translate(...);
+// o objeto é primeiro transladado e depois escalado (M = S * T).
 
 import * as gm from "./graphicsmath";
 import { Camera3D } from "./camera3d";
 import { PointLight } from "./pointlight";
-import { Shader } from "./shader";
+import { Shader, type ShaderVertexBufferLayoutInput } from "./shader";
 import { Pipeline } from "./pipeline";
 import { PhongMaterial } from "./phongmaterial";
 import { Transform } from "./transform";
@@ -17,6 +17,10 @@ import { Scene } from "./scene";
 import { Renderer } from "./renderer";
 import { Cube } from "./cube";
 import { Sphere } from "./sphere";
+import { Quad } from "./quad";
+import { Texture } from "./texture";
+import { Sampler } from "./sampler";
+import { TextureSet } from "./textureset";
 
 let canvas: HTMLCanvasElement | null = null;
 let device: GPUDevice | null = null;
@@ -51,65 +55,164 @@ if (import.meta.hot) {
   });
 }
 
-const viewerPos = gm.vec3(0.0, 4.0, 9.0);
+const viewerPos = gm.vec3(3.0, 3.5, 6.0);
 
-// Nó com uma única forma: transladado para (x, y, z) e escalado por (sx, sy, sz).
-function placed(
-  shape: Cube | Sphere,
-  material: PhongMaterial,
-  [x, y, z]: [number, number, number],
-  [sx, sy, sz]: [number, number, number],
-): Node {
-  const trf = new Transform();
-  trf.translate(x, y, z);
-  trf.scale(sx, sy, sz);
-  return new Node({ trf, apps: [material], shps: [shape] });
-}
+// Layout de buffers de vértice (Cube/Sphere: 0=coord, 1=normal, 2=tangente, 3=texcoord).
+const COORD_NORMAL: ShaderVertexBufferLayoutInput[] = [
+  {
+    arrayStride: 3 * 4,
+    stepMode: "vertex",
+    attributes: [{ format: "float32x3", offset: 0, varName: "coord" }],
+  },
+  {
+    arrayStride: 3 * 4,
+    stepMode: "vertex",
+    attributes: [{ format: "float32x3", offset: 0, varName: "normal" }],
+  },
+];
+const COORD_NORMAL_TEXCOORD: ShaderVertexBufferLayoutInput[] = [
+  ...COORD_NORMAL,
+  { arrayStride: 3 * 4, stepMode: "vertex", attributes: [] }, // tangente: não usada
+  {
+    arrayStride: 2 * 4,
+    stepMode: "vertex",
+    attributes: [{ format: "float32x2", offset: 0, varName: "texcoord" }],
+  },
+];
+// Quad: coordenadas 2D, reaproveitadas como texcoord.
+const QUAD: ShaderVertexBufferLayoutInput[] = [
+  {
+    arrayStride: 2 * 4,
+    stepMode: "vertex",
+    attributes: [{ format: "float32x2", offset: 0, varName: "coord" }],
+  },
+  {
+    arrayStride: 2 * 4,
+    stepMode: "vertex",
+    attributes: [{ format: "float32x2", offset: 0, varName: "texcoord" }],
+  },
+];
 
+// Cena do projeto 2 (mesa com objetos) sobre um chão, com uma luz pontual
+// no lugar do spot. Sem fog e sem plano de corte.
 async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Promise<void> {
   if (canvas === null) throw new Error("canvas not found");
   camera = new Camera3D(viewerPos[0], viewerPos[1], viewerPos[2]);
   camera.createArcball().attach(canvas);
 
-  // Luz pontual (w = 1 em light_position), definida no espaço do mundo.
-  const light = new PointLight(2.0, 6.0, 3.0, "world");
+  // Luz pontual (w = 1 em light_position), definida no espaço do mundo; o
+  // motor a converte para o espaço de iluminação do shader (câmera).
+  const light = new PointLight(3.0, 5.0, 3.0, "world");
 
-  // Iluminação de Phong por fragmento (código base do professor).
+  // Os shaders calculam o vetor de visão como -posição, o que só vale no
+  // espaço da câmera (olho na origem).
   const shader = await Shader.load(device, "/shaders/ilum_frag/lit.wgsl", {
     light,
-    space: "world",
+    space: "camera",
   });
-  shader.setVertexBuffers([
-    {
-      arrayStride: 3 * 4,
-      stepMode: "vertex",
-      attributes: [{ format: "float32x3", offset: 0, varName: "coord" }],
-    },
-    {
-      arrayStride: 3 * 4,
-      stepMode: "vertex",
-      attributes: [{ format: "float32x3", offset: 0, varName: "normal" }],
-    },
-  ]);
+  shader.setVertexBuffers(COORD_NORMAL);
   const pipeline = new Pipeline(shader, targetFormat);
 
-  const floorMat = new PhongMaterial(0.8, 0.8, 0.8);
-  const red = new PhongMaterial(1.0, 0.3, 0.3);
-  const blue = new PhongMaterial(0.3, 0.5, 1.0);
-  const yellow = new PhongMaterial(1.0, 0.9, 0.4);
-  for (const m of [floorMat, red, blue, yellow]) shader.addMaterial(m);
+  // depthBias tira o z-fighting entre o papel e o tampo logo abaixo dele.
+  const shdPaper = await Shader.load(device, "/shaders/ilum_frag/textured.wgsl", {
+    light,
+    space: "camera",
+  });
+  shdPaper.setVertexBuffers(QUAD);
+  const pipelinePaper = new Pipeline(shdPaper, targetFormat, {
+    depthStencil: { depthBias: -1, depthBiasSlopeScale: -1 },
+  });
+
+  const shdBall = await Shader.load(device, "/shaders/projeto3/lit_textured.wgsl", {
+    light,
+    space: "camera",
+  });
+  shdBall.setVertexBuffers(COORD_NORMAL_TEXCOORD);
+  const pipelineBall = new Pipeline(shdBall, targetFormat);
+
+  const floorMat = new PhongMaterial(0.55, 0.45, 0.35);
+  const white = new PhongMaterial(1.0, 1.0, 1.0);
+  const green = new PhongMaterial(0.5, 1.0, 0.5);
+  const red = new PhongMaterial(1.0, 0.5, 0.5);
+  const yellow = new PhongMaterial(1.0, 1.0, 0.5);
+  for (const m of [floorMat, white, red, yellow]) shader.addMaterial(m);
+  shdPaper.addMaterial(white);
+  shdBall.addMaterial(green);
+
+  const paperTextures = new TextureSet([
+    await Texture.load(device, "decal_texture", "/images/paper.jpg"),
+    new Sampler(device, "decal_sampler"),
+  ]);
+  shdPaper.addTextureSet(paperTextures);
+  const ballTextures = new TextureSet([
+    await Texture.load(device, "decal_texture", "/images/soccer_ball.jpg"),
+    new Sampler(device, "decal_sampler"),
+  ]);
+  shdBall.addTextureSet(ballTextures);
 
   const cube = new Cube(device);
+  const quad = new Quad(device);
   const sphere = new Sphere(device);
 
-  // O cubo unitário ocupa y em [0, 1]; o chão é uma placa fina com o topo em y = 0.
+  // Medidas (cubo unitário: x,z em [-0.5, 0.5], y em [0, 1]):
+  //   tampo: y em [-0.3, 0]; pernas: y em [-1.8, -0.3]; chão: topo em y = -1.8.
+  const trfTop = new Transform();
+  trfTop.scale(3.0, 0.3, 3.0);
+  trfTop.translate(0.0, -1.0, 0.0);
+
+  function tableLeg(x: number, z: number): Node {
+    const trf = new Transform();
+    trf.scale(0.3, 1.5, 0.3);
+    trf.translate(x, -1.2 - 0.001, z);
+    return new Node({ trf, apps: [white], shps: [cube] });
+  }
+
+  const trfFloor = new Transform();
+  trfFloor.translate(0.0, -1.9, 0.0);
+  trfFloor.scale(12.0, 0.1, 12.0);
+
+  // tijolo levemente acima do tampo, para não coincidir com ele (z-fighting)
+  const trfBrick = new Transform();
+  trfBrick.scale(1.0, 0.5, 1.0);
+  trfBrick.translate(0, 0.001, 0.0);
+
+  const trfBall = new Transform();
+  trfBall.scale(0.3, 0.3, 0.3);
+  trfBall.translate(0.0, 2.7, 0.0);
+
+  const trfPaper = new Transform();
+  trfPaper.translate(0.8, 0.0, 0.8);
+  trfPaper.rotate(30.0, 0.0, 1.0, 0.0);
+  trfPaper.rotate(90.0, -1.0, 0.0, 0.0);
+  trfPaper.scale(0.5, 0.7, 1.0);
+
+  const trfRedBall = new Transform();
+  trfRedBall.scale(0.4, 0.4, 0.4);
+  trfRedBall.translate(2.5, 1.0, -2.5);
+
   const root = new Node({
     pipeline,
     nodes: [
-      placed(cube, floorMat, [0, -0.1, 0], [10, 0.1, 10]),
-      placed(cube, yellow, [-1.5, 0, 0], [1, 1, 1]),
-      placed(sphere, red, [1.0, 0.6, 0.5], [0.6, 0.6, 0.6]),
-      placed(sphere, blue, [0.0, 0.4, 2.0], [0.4, 0.4, 0.4]),
+      new Node({ trf: trfFloor, apps: [floorMat], shps: [cube] }),
+      new Node({ trf: trfTop, apps: [white], shps: [cube] }),
+      new Node({ trf: trfBrick, apps: [yellow], shps: [cube] }),
+      tableLeg(4.5, 4.5),
+      tableLeg(-4.5, 4.5),
+      tableLeg(4.5, -4.5),
+      tableLeg(-4.5, -4.5),
+      new Node({
+        pipeline: pipelinePaper,
+        trf: trfPaper,
+        apps: [white, paperTextures],
+        shps: [quad],
+      }),
+      new Node({
+        pipeline: pipelineBall,
+        trf: trfBall,
+        apps: [green, ballTextures],
+        shps: [sphere],
+      }),
+      new Node({ trf: trfRedBall, apps: [red], shps: [sphere] }),
     ],
   });
   scene = new Scene(root);
@@ -134,7 +237,7 @@ async function main(): Promise<void> {
   const targetFormat = navigator.gpu.getPreferredCanvasFormat();
   context.configure({ device, format: targetFormat });
 
-  renderer = new Renderer(device, { depthTest: true, clearValue: [0.1, 0.1, 0.15, 1.0] });
+  renderer = new Renderer(device, { depthTest: true, clearValue: [0.6, 0.75, 0.9, 1.0] });
   await initialize(device, targetFormat);
   animationFrameId = requestAnimationFrame(draw);
 }
