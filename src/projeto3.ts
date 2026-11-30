@@ -21,6 +21,8 @@ import { Quad } from "./quad";
 import { Texture } from "./texture";
 import { Sampler } from "./sampler";
 import { TextureSet } from "./textureset";
+import { Luxor } from "./luxor/luxor";
+import type { LuxorEngine } from "./luxor/luxorengine";
 
 let canvas: HTMLCanvasElement | null = null;
 let device: GPUDevice | null = null;
@@ -28,6 +30,8 @@ let context: GPUCanvasContext | null = null;
 let renderer: Renderer | null = null;
 let camera: Camera3D | null = null;
 let scene: Scene | null = null;
+let lamp: LuxorEngine | null = null;
+let lastTime: number | null = null;
 
 let animationFrameId: number | null = null;
 let disposed = false;
@@ -39,6 +43,7 @@ function cleanup(): void {
     cancelAnimationFrame(animationFrameId);
     animationFrameId = null;
   }
+  window.removeEventListener("keydown", onKey);
   context?.unconfigure();
   context = null;
   device?.destroy();
@@ -190,6 +195,16 @@ async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Pr
   trfRedBall.scale(0.4, 0.4, 0.4);
   trfRedBall.translate(2.5, 1.0, -2.5);
 
+  // Luminária do professor: malhas com ~65 unidades de altura, escaladas
+  // para ~1.3 e apoiadas no tampo (y = 0).
+  const luxor = await Luxor.load(device);
+  for (const m of luxor.getMaterials()) shader.addMaterial(m);
+  lamp = luxor.getEngine();
+  const trfLamp = new Transform();
+  trfLamp.translate(-0.9, 0.0, 0.6);
+  trfLamp.scale(0.02, 0.02, 0.02);
+  const lampNode = new Node({ trf: trfLamp, nodes: [luxor.getNode()] });
+
   const root = new Node({
     pipeline,
     nodes: [
@@ -213,15 +228,19 @@ async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Pr
         shps: [sphere],
       }),
       new Node({ trf: trfRedBall, apps: [red], shps: [sphere] }),
+      lampNode,
     ],
   });
   scene = new Scene(root);
 }
 
-function draw(): void {
+function draw(time: number): void {
   if (disposed || context === null || renderer === null || camera === null || scene === null) {
     return;
   }
+  const dt = lastTime === null ? 0 : (time - lastTime) / 1000;
+  lastTime = time;
+  lamp?.update(dt);
   renderer.render(context.getCurrentTexture(), scene, camera);
   animationFrameId = requestAnimationFrame(draw);
 }
@@ -239,7 +258,16 @@ async function main(): Promise<void> {
 
   renderer = new Renderer(device, { depthTest: true, clearValue: [0.6, 0.75, 0.9, 1.0] });
   await initialize(device, targetFormat);
+  window.addEventListener("keydown", onKey);
   animationFrameId = requestAnimationFrame(draw);
+}
+
+function onKey(event: KeyboardEvent): void {
+  if (lamp === null) return;
+  if (event.key === "d") lamp.standDown();
+  else if (event.key === "u") lamp.standUp();
+  else if (event.key === "j") lamp.jumpForward();
+  else if (event.key === "b") lamp.jumpBackward();
 }
 
 void main();

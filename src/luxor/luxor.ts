@@ -28,15 +28,15 @@ export class Luxor {
   static async load(device: GPUDevice): Promise<Luxor> {
     const [baseA, baseB, haste1, haste2, haste3A, haste3B, cupulaA, cupulaB, lampada] =
       await Promise.all([
-        Mesh.load(device, "../../meshes/luxor/base_a.msh"),
-        Mesh.load(device, "../../meshes/luxor/base_b.msh"),
-        Mesh.load(device, "../../meshes/luxor/haste1.msh"),
-        Mesh.load(device, "../../meshes/luxor/haste2.msh"),
-        Mesh.load(device, "../../meshes/luxor/haste3_a.msh"),
-        Mesh.load(device, "../../meshes/luxor/haste3_b.msh"),
-        Mesh.load(device, "../../meshes/luxor/cupula_a.msh"),
-        Mesh.load(device, "../../meshes/luxor/cupula_b.msh"),
-        Mesh.load(device, "../../meshes/luxor/lampada.msh"),
+        Mesh.load(device, "/meshes/luxor/base_a.msh"),
+        Mesh.load(device, "/meshes/luxor/base_b.msh"),
+        Mesh.load(device, "/meshes/luxor/haste1.msh"),
+        Mesh.load(device, "/meshes/luxor/haste2.msh"),
+        Mesh.load(device, "/meshes/luxor/haste3_a.msh"),
+        Mesh.load(device, "/meshes/luxor/haste3_b.msh"),
+        Mesh.load(device, "/meshes/luxor/cupula_a.msh"),
+        Mesh.load(device, "/meshes/luxor/cupula_b.msh"),
+        Mesh.load(device, "/meshes/luxor/lampada.msh"),
       ]);
     const red = new PhongMaterial(1.0, 0.0, 0.0);
     const white = new PhongMaterial(1.0, 1.0, 1.0);
