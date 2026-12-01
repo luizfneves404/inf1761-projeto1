@@ -29,16 +29,22 @@ async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Pr
   const arcball = camera.createArcball();
   arcball.attach(canvas);
 
-  const light = new SpotLight({ x: 3.0, y: 5.0, z: 3.0 }, {
-    x: -1.0, y: -1.7, z: -1.0
-  }, 0.174,20, "world");
+  const light = new SpotLight(
+    { x: 3.0, y: 5.0, z: 3.0 },
+    {
+      x: -1.0,
+      y: -1.7,
+      z: -1.0,
+    },
+    0.174,
+    20,
+    "world",
+  );
 
   const white = new PhongMaterial(1.0, 1.0, 1.0);
   const green = new PhongMaterial(0.5, 1.0, 0.5);
   const red = new PhongMaterial(1.0, 0.5, 0.5);
   const yellow = new PhongMaterial(1.0, 1.0, 0.5);
-  // const paper = await Texture.load(device, "decal_texture", "/images/paper.jpg");
-  // const paperSampler = new Sampler(device, "decal_sampler");
 
   const trf1 = new Transform();
   trf1.scale(3.0, 0.3, 3.0);
@@ -46,11 +52,6 @@ async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Pr
   const trf2 = new Transform();
   trf2.scale(0.3, 0.3, 0.3);
   trf2.translate(0.0, 2.7, 0.0);
-  const trf3 = new Transform();
-  trf3.translate(0.8, 0.0, 0.8);
-  trf3.rotate(30.0, 0.0, 1.0, 0.0);
-  trf3.rotate(90.0, -1.0, 0.0, 0.0);
-  trf3.scale(0.5, 0.7, 1.0);
 
   const cube = new Cube(device);
   const sphere = new Sphere(device);
@@ -73,38 +74,10 @@ async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Pr
   ]);
   const pipeline = new Pipeline(shader, targetFormat, { primitive: { cullMode: "back" } });
 
-  // depthBias/depthBiasSlopeScale replace the old dynamic PolygonOffset
-  // (avoids z-fighting between the paper decal and the "floor" right below it)
-  const shdTex = await Shader.load(device, "/shaders/ilum_frag/textured.wgsl", {
-    light,
-    space: "world",
-  });
-  shdTex.setVertexBuffers([
-    {
-      arrayStride: 2 * 4,
-      stepMode: "vertex",
-      attributes: [{ format: "float32x2", offset: 0, varName: "coord" }],
-    },
-    {
-      arrayStride: 2 * 4,
-      stepMode: "vertex",
-      attributes: [{ format: "float32x2", offset: 0, varName: "texcoord" }],
-    },
-  ]);
-  const pipelineTex = new Pipeline(shdTex, targetFormat, {
-    primitive: { cullMode: "none" },
-    depthStencil: { depthBias: -1, depthBiasSlopeScale: -1 },
-  });
-
-  // white is used under both shaders (the plain sphere and the
-  // textured quad), so it's registered on each independently.
   shader.addMaterial(white);
   shader.addMaterial(green);
   shader.addMaterial(red);
   shader.addMaterial(yellow);
-  shdTex.addMaterial(white);
-  // const paperTextures = new TextureSet([paper, paperSampler]);
-  // shdTex.addTextureSet(paperTextures);
 
   function treeLeg(translateX: number, translateY: number, translateZ: number) {
     const trf4 = new Transform();
@@ -130,7 +103,6 @@ async function initialize(device: GPUDevice, targetFormat: GPUTextureFormat): Pr
       treeLeg(-4.5, -1.2, 4.5),
       treeLeg(4.5, -1.2, -4.5),
       treeLeg(-4.5, -1.2, -4.5),
-      // new Node({ pipeline: pipelineTex, trf: trf3, apps: [white, paperTextures], shps: [quad] }),
       new Node({ trf: trf2, apps: [green], shps: [sphere] }),
       new Node({ trf: trf6, apps: [red], shps: [sphere] }),
     ],

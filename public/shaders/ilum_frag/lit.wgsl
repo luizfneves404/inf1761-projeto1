@@ -24,7 +24,7 @@ struct Material {
 @group(2) @binding(0) var<uniform> material: Material;
 
 struct VertexOutput {
-  @builtin(position) clip_position: vec4<f32>,
+  @builtin(position) @invariant clip_position: vec4<f32>,
   @location(0) normal: vec3<f32>,
   @location(1) light: vec3<f32>,
   @location(2) view: vec3<f32>,
@@ -44,18 +44,22 @@ fn vs_main (@builtin(instance_index) instance_index: u32, @location(0) coord: ve
   if (global.light_position.w == 0.0) {
     light = normalize(global.light_position.xyz);
   } else {
-    light = normalize(global.light_position.xyz - veye);
+    light = global.light_position.xyz - veye;
   }
   out.normal = (m.normal * vec4<f32>(normal, 0.0)).xyz;
   out.light = light;
-  out.view = normalize(-veye);
+  out.view = -veye;
   out.clip_position = global.projection * (m.vertex * vec4<f32>(coord, 1.0));
   return out;
 }
 
 @fragment
 fn fs_main (in: VertexOutput) -> @location(0) vec4<f32> {
-  // renormaliza: a interpolacao entre vertices desnormaliza normal/luz/vista
+  // luz e vista chegam sem normalizar: (luz - p) e (-p) variam de forma
+  // afim com a posicao p, entao a interpolacao entre vertices da o valor
+  // exato do pixel; so aqui, depois de interpolar, viram direcoes. Se
+  // fossem normalizadas no vertice, a interpolacao erraria em triangulos
+  // grandes (o chao). A normal tambem e renormalizada: interpolar encurta.
   let normal = normalize(in.normal);
   let light = normalize(in.light);
   let view = normalize(in.view);

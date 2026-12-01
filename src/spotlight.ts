@@ -31,6 +31,11 @@ export class SpotLight extends Light {
     if (!(position instanceof Float32Array)) throw new Error("light_position must be a vec4");
     const direction = this.get("light_direction");
     if (!(direction instanceof Float32Array)) throw new Error("light_direction must be a vec4");
-    return { light_position: gm.mat4MulVec4(matrix, position),light_direction: gm.normalize(gm.mat4MulVec4(matrix, gm.vec4(direction[0],direction[1],direction[2],0.0))) };
+    return {
+      light_position: gm.mat4MulVec4(matrix, position),
+      light_direction: gm.normalize(
+        gm.mat4MulVec4(matrix, gm.vec4(direction[0], direction[1], direction[2], 0.0)),
+      ),
+    };
   }
 }
