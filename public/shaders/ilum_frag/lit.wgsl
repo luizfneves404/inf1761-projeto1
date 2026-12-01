@@ -24,7 +24,7 @@ struct Material {
 @group(2) @binding(0) var<uniform> material: Material;
 
 struct VertexOutput {
-  @builtin(position) clip_position: vec4<f32>,
+  @builtin(position) @invariant clip_position: vec4<f32>,
   @location(0) normal: vec3<f32>,
   @location(1) light: vec3<f32>,
   @location(2) view: vec3<f32>,
